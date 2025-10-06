@@ -16,11 +16,11 @@ class ComprasState(models.Model):
     def _compute_entrega_state(self):
         """Calcula y actualiza el estado de recepción según el estado de los pickings."""
         for order in self:
-            group = self.env["procurement.group"].search([('name', '=', order.name)], limit=1)
+            group = self.id
             if not group:
                 continue
 
-            pickings = self.env["stock.picking"].search([('group_id', '=', group.id)])
+            pickings = self.env["stock.picking"].search([('purchase_id', '=', group)])
             if not pickings:
                 continue
 
@@ -69,16 +69,16 @@ class StockPicking(models.Model):
 
     def button_validate(self):
         res = super().button_validate()
-        if self.group_id:
-            purchase_order = self.env['purchase.order'].search([('name', '=', self.group_id.name)], limit=1)
+        if self.purchase_id:
+            purchase_order = self.env['purchase.order'].search([('id', '=', self.purchase_id.id)], limit=1)
             if purchase_order:
                 purchase_order._compute_entrega_state()
         return res
 
     def action_cancel(self):
         res = super().action_cancel()
-        if self.group_id:
-            purchase_order = self.env['purchase.order'].search([('name', '=', self.group_id.name)], limit=1)
+        if self.purchase_id:
+            purchase_order = self.env['purchase.order'].search([('id', '=', self.purchase_id.id)], limit=1)
             if purchase_order:
                 purchase_order._compute_entrega_state()
         return res
