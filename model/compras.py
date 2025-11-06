@@ -5,13 +5,14 @@ class ComprasState(models.Model):
     _inherit = "purchase.order"
     _description = "Estado de orden de compra"
 
-    state = fields.Selection(
-        selection_add=[
+    state_recepcion = fields.Selection(
+        [
             ('parcial', 'Recepción Parcial'),
             ('recepcionado', 'Recepcionado'),
             ('devuelto', 'Devuelto'),  # opcional
-        ]
+        ], string="Estado de recepcion"
     )
+
 
     def _compute_entrega_state(self):
         """Calcula y actualiza el estado de recepción según el estado de los pickings."""
@@ -38,13 +39,13 @@ class ComprasState(models.Model):
 
             # Lógica corregida fuera del bucle
             if cancelled_count == len(pickings):
-                order.state = 'devuelto'
+                order.state_recepcion = 'devuelto'
             elif done_count == len(pickings):
-                order.state = 'recepcionado'
+                order.state_recepcion = 'recepcionado'
             elif done_count > 0 or partial:
-                order.state = 'parcial'
+                order.state_recepcion = 'parcial'
             else:
-                order.state = 'pendiente'
+                order.state_recepcion = 'pendiente'
 
 
 
