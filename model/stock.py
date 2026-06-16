@@ -7,47 +7,112 @@ _logger = logging.getLogger(__name__)
 class StockPicking(models.Model):
     _inherit = "stock.picking"
 
-    def _get_vendedor_desde_picking(self, picking):
+    def _get_sale_order_por_producto_fifo(self, product_id, qty_recibida):
         """
-        Busca el vendedor con dos estrategias:
-        1. Si el picking viene de una orden de compra vinculada a una venta (sale_id)
-        2. Si no, busca órdenes de venta por producto, ordenadas por fecha (FIFO)
-        Retorna: (sale_order, vendedor) o (None, None)
-        """
-        sale_order = None
+        Busca la orden de venta con cantidad pendiente de entrega (FIFO).
+        Criterio: primera cotización confirmada que aún tiene qty sin entregar
+        para este producto, ordenada por fecha de confirmación ascendente.
 
-        # ── ESTRATEGIA 1: picking → purchase → sale_id ──────────────────
-        purchase_order = picking.purchase_id
-        if purchase_order and purchase_order.sale_id:
-            sale_order = purchase_order.sale_id
+        Retorna: (sale_order, qty_pendiente) o (None, 0)
+        """
+        sale_lines = self.env['sale.order.line'].search([
+            ('product_id', '=', product_id),
+            ('order_id.state', 'in', ['sale', 'done']),
+            ('qty_to_deliver', '>', 0),
+        ], order='order_id asc')
+
+        if not sale_lines:
             _logger.info(
-                "Vendedor encontrado por sale_id directo: %s → %s",
-                purchase_order.name,
-                sale_order.name,
+                "No hay órdenes de venta pendientes para producto ID %s",
+                product_id,
             )
+            return None, 0
 
-        # ── ESTRATEGIA 2: Buscar por productos en órdenes de venta (FIFO) ─
-        if not sale_order:
-            productos_picking = picking.move_ids.mapped('product_id')
+        sale_line = sale_lines[0]
+        sale_order = sale_line.order_id
 
-            if productos_picking:
-                sale_lines = self.env['sale.order.line'].search([
-                    ('product_id', 'in', productos_picking.ids),
-                    ('order_id.state', 'in', ['sale', 'done']),
-                ], order='order_id asc')
+        _logger.info(
+            "FIFO: producto %s → venta %s (fecha: %s, pendiente: %s)",
+            sale_line.product_id.name,
+            sale_order.name,
+            sale_order.date_order,
+            sale_line.qty_to_deliver,
+        )
 
-                if sale_lines:
-                    sale_order = sale_lines[0].order_id
+        return sale_order, sale_line.qty_to_deliver
+
+    def _get_ventas_desde_picking(self, picking):
+        """
+        Retorna dict {sale_order: [productos]} agrupado por orden de venta.
+
+        Estrategias por orden de prioridad para cada move:
+          1. purchase_line → sale_line_id (MTO directo)
+          2. purchase_order → sale_id (una sola venta en la OC)
+          3. FIFO por producto: primera venta confirmada con qty pendiente
+        """
+        resultado = {}
+
+        for move in picking.move_ids:
+            purchase_line = move.purchase_line_id
+            if not purchase_line:
+                continue
+
+            qty_recibida = move.quantity
+            qty_pedida = purchase_line.product_qty
+
+            if qty_recibida <= 0:
+                continue
+
+            sale_order = None
+
+            # ── ESTRATEGIA 1: MTO — purchase_line tiene sale_line_id directo ──
+            if hasattr(purchase_line, 'sale_line_id') and purchase_line.sale_line_id:
+                sale_order = purchase_line.sale_line_id.order_id
+                _logger.info(
+                    "[E1-MTO] %s → venta %s",
+                    move.product_id.name, sale_order.name,
+                )
+
+            # ── ESTRATEGIA 2: OC vinculada a una sola venta (sale_id) ─────────
+            if not sale_order:
+                purchase_order = picking.purchase_id
+                if purchase_order and purchase_order.sale_id:
+                    sale_order = purchase_order.sale_id
                     _logger.info(
-                        "Vendedor encontrado por producto FIFO: %s",
-                        sale_order.name,
+                        "[E2-sale_id] %s → venta %s",
+                        move.product_id.name, sale_order.name,
                     )
 
-        if not sale_order:
-            return None, None
+            # ── ESTRATEGIA 3: FIFO — primera venta con qty pendiente ──────────
+            if not sale_order:
+                sale_order, qty_pendiente = self._get_sale_order_por_producto_fifo(
+                    move.product_id.id, qty_recibida
+                )
+                if sale_order:
+                    _logger.info(
+                        "[E3-FIFO] %s → venta %s (pendiente: %s, recibido: %s)",
+                        move.product_id.name, sale_order.name,
+                        qty_pendiente, qty_recibida,
+                    )
 
-        vendedor = sale_order.user_id
-        return sale_order, vendedor
+            if not sale_order:
+                _logger.info(
+                    "Sin orden de venta para producto %s en picking %s — se omite.",
+                    move.product_id.name, picking.name,
+                )
+                continue
+
+            # Agrupamos bajo la orden de venta encontrada
+            if sale_order not in resultado:
+                resultado[sale_order] = []
+
+            resultado[sale_order].append({
+                "product_id": move.product_id.id,
+                "cantidad": qty_recibida,
+                "is_total": qty_recibida >= qty_pedida,
+            })
+
+        return resultado
 
     def _build_productos_html(self, productos_email):
         """Construye las filas HTML de productos (reutilizable en correo y chatter)."""
@@ -73,11 +138,11 @@ class StockPicking(models.Model):
         <div style="font-family: Arial, sans-serif; max-width: 650px; margin: auto;">
             <h2 style="color: #1565c0;">📦 Recepción de Mercancía Validada</h2>
             <p>Estimado/a <strong>{sale_order.user_id.name if sale_order else 'Vendedor'}</strong>,</p>
-            <p>Se ha validado la siguiente recepción de almacén:</p>
+            <p>Se ha validado la siguiente recepción de almacén con productos de tu orden de venta:</p>
 
             <table style="width:100%; border-collapse:collapse; margin: 10px 0;">
                 <tr style="background:#f5f5f5;">
-                    <td style="padding:8px; border:1px solid #ddd;"><strong>Referencia</strong></td>
+                    <td style="padding:8px; border:1px solid #ddd;"><strong>Recepción</strong></td>
                     <td style="padding:8px; border:1px solid #ddd;">{picking.name}</td>
                 </tr>
                 <tr>
@@ -89,12 +154,12 @@ class StockPicking(models.Model):
                     <td style="padding:8px; border:1px solid #ddd;">{picking.purchase_id.name if picking.purchase_id else '-'}</td>
                 </tr>
                 <tr>
-                    <td style="padding:8px; border:1px solid #ddd;"><strong>Orden de Venta</strong></td>
-                    <td style="padding:8px; border:1px solid #ddd;">{sale_order.name if sale_order else '-'}</td>
+                    <td style="padding:8px; border:1px solid #ddd;"><strong>Tu Orden de Venta</strong></td>
+                    <td style="padding:8px; border:1px solid #ddd;">{sale_order.name}</td>
                 </tr>
             </table>
 
-            <h3 style="color:#333; margin-top:20px;">Productos Recibidos</h3>
+            <h3 style="color:#333; margin-top:20px;">Tus Productos Recibidos</h3>
             <table style="width:100%; border-collapse:collapse;">
                 <thead>
                     <tr style="background:#1565c0; color:white;">
@@ -116,16 +181,12 @@ class StockPicking(models.Model):
         """
 
     def _notify_chatter_sale_order(self, picking, sale_order, vendedor, productos_email):
-        """
-        Publica un mensaje en el chatter de la orden de venta
-        y notifica al vendedor con una actividad pendiente.
-        """
+        """Publica mensaje en chatter y crea actividad en la orden de venta."""
         filas_html = self._build_productos_html(productos_email)
 
-        # ── 1. Mensaje en el chatter de la orden de venta ──────────────
         body_chatter = f"""
         <div style="font-family: Arial, sans-serif;">
-            <p>📦 <strong>Mercancía recibida en almacén</strong></p>
+            <p>📦 <strong>Mercancía recibida en almacén para esta orden</strong></p>
             <table style="width:100%; border-collapse:collapse;">
                 <tr style="background:#f5f5f5;">
                     <td style="padding:6px; border:1px solid #ddd;"><strong>Recepción</strong></td>
@@ -140,7 +201,6 @@ class StockPicking(models.Model):
                     <td style="padding:6px; border:1px solid #ddd;">{picking.purchase_id.name if picking.purchase_id else '-'}</td>
                 </tr>
             </table>
-
             <br/>
             <table style="width:100%; border-collapse:collapse;">
                 <thead>
@@ -150,46 +210,38 @@ class StockPicking(models.Model):
                         <th style="padding:6px; border:1px solid #ddd;">Estado</th>
                     </tr>
                 </thead>
-                <tbody>
-                    {filas_html}
-                </tbody>
+                <tbody>{filas_html}</tbody>
             </table>
         </div>
         """
 
-        # Posteamos en el chatter mencionando al vendedor para que reciba notificación
         sale_order.message_post(
             body=body_chatter,
-            subject=f'Recepción Validada - {picking.name}',
+            subject=f'Recepción de productos para tu venta - {picking.name}',
             message_type='comment',
-            subtype_xmlid='mail.mt_note',        # nota interna (no sale al cliente)
-            partner_ids=[vendedor.partner_id.id], # menciona al vendedor → notificación en Odoo
+            subtype_xmlid='mail.mt_note',
+            partner_ids=[vendedor.partner_id.id],
             author_id=self.env.ref('base.user_root').partner_id.id,
         )
 
         _logger.info(
             "Notificación en chatter publicada en %s para vendedor %s",
-            sale_order.name,
-            vendedor.name,
+            sale_order.name, vendedor.name,
         )
 
-        # ── 2. Actividad pendiente para el vendedor ─────────────────────
-        # Buscamos el tipo de actividad "To Do" (tarea)
         activity_type = self.env.ref('mail.mail_activity_data_todo', raise_if_not_found=False)
         if not activity_type:
             activity_type = self.env['mail.activity.type'].search([], limit=1)
 
         if activity_type:
-            # Resumen de productos parciales para la actividad
             parciales = [
                 self.env['product.product'].browse(p['product_id']).display_name
                 for p in productos_email if not p['is_total']
             ]
             nota = (
                 f"Recepción {picking.name} validada."
-                + (f" Productos con entrega parcial: {', '.join(parciales)}." if parciales else " Todos los productos recibidos completos.")
+                + (f" Productos parciales: {', '.join(parciales)}." if parciales else " Todo recibido completo.")
             )
-
             sale_order.activity_schedule(
                 activity_type_id=activity_type.id,
                 summary=f'📦 Mercancía recibida - {picking.name}',
@@ -199,32 +251,28 @@ class StockPicking(models.Model):
 
             _logger.info(
                 "Actividad creada en %s asignada a %s",
-                sale_order.name,
-                vendedor.name,
+                sale_order.name, vendedor.name,
             )
 
     def _send_email_vendedor(self, picking, sale_order, vendedor, productos_email):
         """Envía el correo al vendedor usando el servidor SMTP de la empresa."""
-
         if not vendedor or not vendedor.email:
             _logger.warning(
-                "No se pudo enviar correo: vendedor sin email en picking %s",
-                picking.name,
+                "Vendedor sin email en picking %s", picking.name
             )
             return
 
         company = picking.company_id or self.env.company
-
-        mail_server = self.env['ir.mail_server'].sudo().search([
-            ('company_ids', 'in', company.id),
-        ], limit=1)
+        mail_server = self.env['ir.mail_server'].sudo().search(
+            [('company_ids', 'in', company.id)], limit=1
+        )
         if not mail_server:
             mail_server = self.env['ir.mail_server'].sudo().search([], limit=1)
 
         body_html = self._build_email_body(picking, sale_order, productos_email)
 
         mail_vals = {
-            'subject': f'Recepción Validada - {picking.name}',
+            'subject': f'Recepción de productos para tu venta - {picking.name}',
             'email_from': company.email or (mail_server.smtp_user if mail_server else ''),
             'email_to': vendedor.email,
             'body_html': body_html,
@@ -238,16 +286,13 @@ class StockPicking(models.Model):
             else:
                 mail.sudo().send()
             _logger.info(
-                "Correo enviado a vendedor %s (%s) para picking %s",
-                vendedor.name,
-                vendedor.email,
-                picking.name,
+                "Correo enviado a %s (%s) para picking %s - venta %s",
+                vendedor.name, vendedor.email, picking.name, sale_order.name,
             )
         except Exception as e:
             _logger.exception(
-                "Error al enviar correo para picking %s: %s",
-                picking.name,
-                str(e),
+                "Error al enviar correo picking %s venta %s: %s",
+                picking.name, sale_order.name, str(e),
             )
 
     def button_validate(self):
@@ -257,42 +302,36 @@ class StockPicking(models.Model):
             if picking.picking_type_code != 'incoming':
                 continue
 
-            productos_email = []
+            ventas_productos = self._get_ventas_desde_picking(picking)
 
-            for move in picking.move_ids:
-                purchase_line = move.purchase_line_id
-                if not purchase_line:
-                    continue
-
-                qty_recibida = move.quantity
-                qty_pedida = purchase_line.product_qty
-
-                if qty_recibida <= 0:
-                    continue
-
-                productos_email.append({
-                    "product_id": move.product_id.id,
-                    "cantidad": qty_recibida,
-                    "is_total": qty_recibida >= qty_pedida,
-                })
-
-            if not productos_email:
-                continue
-
-            sale_order, vendedor = self._get_vendedor_desde_picking(picking)
-
-            if not vendedor:
+            if not ventas_productos:
                 _logger.info(
-                    "No se encontró vendedor para picking %s, no se envía correo.",
+                    "No se encontraron órdenes de venta para picking %s",
                     picking.name,
                 )
                 continue
 
-            # ── Correo externo al vendedor ──────────────────────────────
-            self._send_email_vendedor(picking, sale_order, vendedor, productos_email)
+            _logger.info(
+                "Picking %s → %d orden(es) de venta: %s",
+                picking.name,
+                len(ventas_productos),
+                [so.name for so in ventas_productos.keys()],
+            )
 
-            # ── Notificación interna en la orden de venta ───────────────
-            if sale_order:
+            for sale_order, productos_email in ventas_productos.items():
+                vendedor = sale_order.user_id
+
+                if not vendedor:
+                    _logger.info(
+                        "Orden %s sin vendedor asignado, se omite.",
+                        sale_order.name,
+                    )
+                    continue
+
+                # Correo externo al vendedor
+                self._send_email_vendedor(picking, sale_order, vendedor, productos_email)
+
+                # Notificación interna en la orden de venta
                 self._notify_chatter_sale_order(picking, sale_order, vendedor, productos_email)
 
         return res
