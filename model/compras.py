@@ -5,6 +5,7 @@ class ComprasState(models.Model):
     _inherit = "purchase.order"
     _description = "Estado de orden de compra"
 
+
     state_recepcion = fields.Selection(
         [
             ('parcial', 'Recepción Parcial'),
