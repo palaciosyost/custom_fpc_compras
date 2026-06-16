@@ -28,16 +28,13 @@ class StockPicking(models.Model):
 
         # ── ESTRATEGIA 2: Buscar por productos en órdenes de venta (FIFO) ─
         if not sale_order:
-            # Obtenemos los productos del picking
             productos_picking = picking.move_ids.mapped('product_id')
 
             if productos_picking:
-                # Buscamos órdenes de venta confirmadas que tengan esos productos
-                # ordenadas por fecha de creación (FIFO)
                 sale_lines = self.env['sale.order.line'].search([
                     ('product_id', 'in', productos_picking.ids),
                     ('order_id.state', 'in', ['sale', 'done']),
-                ], order='order_id asc')  # asc = primero en llegar, primero en salir
+                ], order='order_id asc')
 
                 if sale_lines:
                     sale_order = sale_lines[0].order_id
@@ -52,9 +49,8 @@ class StockPicking(models.Model):
         vendedor = sale_order.user_id
         return sale_order, vendedor
 
-    def _build_email_body(self, picking, sale_order, productos_email):
-        """Construye el HTML del correo con los productos del picking."""
-
+    def _build_productos_html(self, productos_email):
+        """Construye las filas HTML de productos (reutilizable en correo y chatter)."""
         filas_html = ""
         for p in productos_email:
             product = self.env['product.product'].browse(p['product_id'])
@@ -67,8 +63,11 @@ class StockPicking(models.Model):
                     <td style="padding:8px; border:1px solid #ddd; text-align:center;">{estado}</td>
                 </tr>
             """
+        return filas_html
 
-        sale_info = f"Orden de Venta: <strong>{sale_order.name}</strong><br/>" if sale_order else ""
+    def _build_email_body(self, picking, sale_order, productos_email):
+        """Construye el HTML completo del correo."""
+        filas_html = self._build_productos_html(productos_email)
 
         return f"""
         <div style="font-family: Arial, sans-serif; max-width: 650px; margin: auto;">
@@ -116,6 +115,94 @@ class StockPicking(models.Model):
         </div>
         """
 
+    def _notify_chatter_sale_order(self, picking, sale_order, vendedor, productos_email):
+        """
+        Publica un mensaje en el chatter de la orden de venta
+        y notifica al vendedor con una actividad pendiente.
+        """
+        filas_html = self._build_productos_html(productos_email)
+
+        # ── 1. Mensaje en el chatter de la orden de venta ──────────────
+        body_chatter = f"""
+        <div style="font-family: Arial, sans-serif;">
+            <p>📦 <strong>Mercancía recibida en almacén</strong></p>
+            <table style="width:100%; border-collapse:collapse;">
+                <tr style="background:#f5f5f5;">
+                    <td style="padding:6px; border:1px solid #ddd;"><strong>Recepción</strong></td>
+                    <td style="padding:6px; border:1px solid #ddd;">{picking.name}</td>
+                </tr>
+                <tr>
+                    <td style="padding:6px; border:1px solid #ddd;"><strong>Proveedor</strong></td>
+                    <td style="padding:6px; border:1px solid #ddd;">{picking.partner_id.name or '-'}</td>
+                </tr>
+                <tr style="background:#f5f5f5;">
+                    <td style="padding:6px; border:1px solid #ddd;"><strong>Orden de Compra</strong></td>
+                    <td style="padding:6px; border:1px solid #ddd;">{picking.purchase_id.name if picking.purchase_id else '-'}</td>
+                </tr>
+            </table>
+
+            <br/>
+            <table style="width:100%; border-collapse:collapse;">
+                <thead>
+                    <tr style="background:#1565c0; color:white;">
+                        <th style="padding:6px; border:1px solid #ddd; text-align:left;">Producto</th>
+                        <th style="padding:6px; border:1px solid #ddd;">Cantidad</th>
+                        <th style="padding:6px; border:1px solid #ddd;">Estado</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {filas_html}
+                </tbody>
+            </table>
+        </div>
+        """
+
+        # Posteamos en el chatter mencionando al vendedor para que reciba notificación
+        sale_order.message_post(
+            body=body_chatter,
+            subject=f'Recepción Validada - {picking.name}',
+            message_type='comment',
+            subtype_xmlid='mail.mt_note',        # nota interna (no sale al cliente)
+            partner_ids=[vendedor.partner_id.id], # menciona al vendedor → notificación en Odoo
+            author_id=self.env.ref('base.user_root').partner_id.id,
+        )
+
+        _logger.info(
+            "Notificación en chatter publicada en %s para vendedor %s",
+            sale_order.name,
+            vendedor.name,
+        )
+
+        # ── 2. Actividad pendiente para el vendedor ─────────────────────
+        # Buscamos el tipo de actividad "To Do" (tarea)
+        activity_type = self.env.ref('mail.mail_activity_data_todo', raise_if_not_found=False)
+        if not activity_type:
+            activity_type = self.env['mail.activity.type'].search([], limit=1)
+
+        if activity_type:
+            # Resumen de productos parciales para la actividad
+            parciales = [
+                self.env['product.product'].browse(p['product_id']).display_name
+                for p in productos_email if not p['is_total']
+            ]
+            nota = (
+                f"Recepción {picking.name} validada."
+                + (f" Productos con entrega parcial: {', '.join(parciales)}." if parciales else " Todos los productos recibidos completos.")
+            )
+
+            sale_order.activity_schedule(
+                activity_type_id=activity_type.id,
+                summary=f'📦 Mercancía recibida - {picking.name}',
+                note=nota,
+                user_id=vendedor.id,
+            )
+
+            _logger.info(
+                "Actividad creada en %s asignada a %s",
+                sale_order.name,
+                vendedor.name,
+            )
+
     def _send_email_vendedor(self, picking, sale_order, vendedor, productos_email):
         """Envía el correo al vendedor usando el servidor SMTP de la empresa."""
 
@@ -128,7 +215,6 @@ class StockPicking(models.Model):
 
         company = picking.company_id or self.env.company
 
-        # Servidor SMTP de la empresa
         mail_server = self.env['ir.mail_server'].sudo().search([
             ('company_ids', 'in', company.id),
         ], limit=1)
@@ -139,7 +225,7 @@ class StockPicking(models.Model):
 
         mail_vals = {
             'subject': f'Recepción Validada - {picking.name}',
-            'email_from': company.email or mail_server.smtp_user,
+            'email_from': company.email or (mail_server.smtp_user if mail_server else ''),
             'email_to': vendedor.email,
             'body_html': body_html,
             'auto_delete': True,
@@ -147,7 +233,10 @@ class StockPicking(models.Model):
 
         try:
             mail = self.env['mail.mail'].sudo().create(mail_vals)
-            mail.sudo().with_context(mail_server_id=mail_server.id).send()
+            if mail_server:
+                mail.sudo().with_context(mail_server_id=mail_server.id).send()
+            else:
+                mail.sudo().send()
             _logger.info(
                 "Correo enviado a vendedor %s (%s) para picking %s",
                 vendedor.name,
@@ -165,7 +254,6 @@ class StockPicking(models.Model):
         res = super().button_validate()
 
         for picking in self:
-            # Solo procesamos recepciones (entrada de mercancía)
             if picking.picking_type_code != 'incoming':
                 continue
 
@@ -185,7 +273,6 @@ class StockPicking(models.Model):
                 productos_email.append({
                     "product_id": move.product_id.id,
                     "cantidad": qty_recibida,
-                    # is_total=True si recibimos todo lo pedido
                     "is_total": qty_recibida >= qty_pedida,
                 })
 
@@ -201,6 +288,11 @@ class StockPicking(models.Model):
                 )
                 continue
 
+            # ── Correo externo al vendedor ──────────────────────────────
             self._send_email_vendedor(picking, sale_order, vendedor, productos_email)
+
+            # ── Notificación interna en la orden de venta ───────────────
+            if sale_order:
+                self._notify_chatter_sale_order(picking, sale_order, vendedor, productos_email)
 
         return res
