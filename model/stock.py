@@ -10,36 +10,39 @@ class StockPicking(models.Model):
     def _get_sale_order_por_producto_fifo(self, product_id, qty_recibida):
         """
         Busca la orden de venta con cantidad pendiente de entrega (FIFO).
-        Criterio: primera cotización confirmada que aún tiene qty sin entregar
-        para este producto, ordenada por fecha de confirmación ascendente.
-
+        qty_to_deliver no es stored en Odoo 19, filtramos en Python.
         Retorna: (sale_order, qty_pendiente) o (None, 0)
         """
         sale_lines = self.env['sale.order.line'].search([
             ('product_id', '=', product_id),
             ('order_id.state', 'in', ['sale', 'done']),
-            ('qty_to_deliver', '>', 0),
         ], order='order_id asc')
 
-        if not sale_lines:
+        # Filtramos en Python las que tienen cantidad pendiente de entregar
+        pendientes = sale_lines.filtered(
+            lambda l: (l.product_uom_qty - l.qty_delivered) > 0
+        )
+
+        if not pendientes:
             _logger.info(
                 "No hay órdenes de venta pendientes para producto ID %s",
                 product_id,
             )
             return None, 0
 
-        sale_line = sale_lines[0]
+        sale_line = pendientes[0]
         sale_order = sale_line.order_id
+        qty_pendiente = sale_line.product_uom_qty - sale_line.qty_delivered
 
         _logger.info(
             "FIFO: producto %s → venta %s (fecha: %s, pendiente: %s)",
             sale_line.product_id.name,
             sale_order.name,
             sale_order.date_order,
-            sale_line.qty_to_deliver,
+            qty_pendiente,
         )
 
-        return sale_order, sale_line.qty_to_deliver
+        return sale_order, qty_pendiente
 
     def _get_ventas_desde_picking(self, picking):
         """
@@ -47,7 +50,7 @@ class StockPicking(models.Model):
 
         Estrategias por orden de prioridad para cada move:
           1. purchase_line → sale_line_id (MTO directo)
-          2. purchase_order → sale_id (una sola venta en la OC)
+          2. purchase_order → sale_id (solo si existe el campo)
           3. FIFO por producto: primera venta confirmada con qty pendiente
         """
         resultado = {}
@@ -74,9 +77,14 @@ class StockPicking(models.Model):
                 )
 
             # ── ESTRATEGIA 2: OC vinculada a una sola venta (sale_id) ─────────
+            # Verificamos con hasattr porque en Odoo 19 este campo no existe siempre
             if not sale_order:
                 purchase_order = picking.purchase_id
-                if purchase_order and purchase_order.sale_id:
+                if (
+                    purchase_order
+                    and hasattr(purchase_order, 'sale_id')
+                    and purchase_order.sale_id
+                ):
                     sale_order = purchase_order.sale_id
                     _logger.info(
                         "[E2-sale_id] %s → venta %s",
@@ -102,7 +110,6 @@ class StockPicking(models.Model):
                 )
                 continue
 
-            # Agrupamos bajo la orden de venta encontrada
             if sale_order not in resultado:
                 resultado[sale_order] = []
 
@@ -215,11 +222,13 @@ class StockPicking(models.Model):
         </div>
         """
 
+        # ── FIX: usar Markup para que Odoo no escape el HTML ──────────────
+        from markupsafe import Markup
+
         sale_order.message_post(
-            body=body_chatter,
-            subject=f'Recepción de productos para tu venta - {picking.name}',
+            body=Markup(body_chatter),          # ← Markup evita el escape del HTML
             message_type='comment',
-            subtype_xmlid='mail.mt_note',
+            subtype_xmlid='mail.mt_note',       # nota interna
             partner_ids=[vendedor.partner_id.id],
             author_id=self.env.ref('base.user_root').partner_id.id,
         )
@@ -229,6 +238,7 @@ class StockPicking(models.Model):
             sale_order.name, vendedor.name,
         )
 
+        # ── Actividad pendiente ────────────────────────────────────────────
         activity_type = self.env.ref('mail.mail_activity_data_todo', raise_if_not_found=False)
         if not activity_type:
             activity_type = self.env['mail.activity.type'].search([], limit=1)
@@ -328,10 +338,7 @@ class StockPicking(models.Model):
                     )
                     continue
 
-                # Correo externo al vendedor
                 self._send_email_vendedor(picking, sale_order, vendedor, productos_email)
-
-                # Notificación interna en la orden de venta
                 self._notify_chatter_sale_order(picking, sale_order, vendedor, productos_email)
 
         return res
